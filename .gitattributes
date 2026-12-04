@@ -1,0 +1,9 @@
+# Ensure Linux-friendly LF line endings for code, manifests, and docs
+* text=auto eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+LICENSE text eol=lf
+
+# Treat audio assets strictly as binary
+*.wav binary
