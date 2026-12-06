@@ -23,6 +23,7 @@ import wave
 EMOTION_NAME_RE = re.compile(r'^[a-z0-9_]{1,32}$')
 HEAD_AXIS_NAMES = ('neck', 'head_pitch', 'head_yaw', 'head_roll')
 VALID_RISKS = ('low', 'medium', 'high')
+VALID_END_MODES = ('keep', 'off', 'hold')
 
 HEAD_LIMIT_RAD = 1.0
 MOUTH_MAX_LIMIT_DEG = 30.0
@@ -77,6 +78,17 @@ class EmotionSpec:
     uses_mouth: bool
     fingerprint: str
     sit: bool = False
+    soften_at_s: Optional[float] = None
+    soften_duration_s: float = 1.0
+    relax_at_s: Optional[float] = None
+    push_knee_deg: float = 0.0
+    reinit_at_s: Optional[float] = None
+    reinit_ramp_s: float = 2.0
+    end_mode: str = 'keep'
+
+    @property
+    def has_fall_stages(self) -> bool:
+        return self.soften_at_s is not None or self.relax_at_s is not None
 
     def sample(self, elapsed_s: float) -> Optional[Tuple[List[float], float]]:
         """Linearly interpolate (head_4_rad, mouth_deg) at elapsed_s, or None when finished."""
@@ -137,6 +149,14 @@ class EmotionSpec:
             'mouth_max_deg': round(self.mouth_max_deg, 2),
             'uses_mouth': self.uses_mouth,
             'sit': self.sit,
+            'has_fall_stages': self.has_fall_stages,
+            'soften_at_s': None if self.soften_at_s is None else round(self.soften_at_s, 3),
+            'soften_duration_s': round(self.soften_duration_s, 3),
+            'relax_at_s': None if self.relax_at_s is None else round(self.relax_at_s, 3),
+            'push_knee_deg': self.push_knee_deg,
+            'reinit_at_s': None if self.reinit_at_s is None else round(self.reinit_at_s, 3),
+            'reinit_ramp_s': round(self.reinit_ramp_s, 3),
+            'end_mode': self.end_mode,
             'codec_motion_delay_ms': self.codec_motion_delay_ms,
             'offline_motion_delay_ms': self.offline_motion_delay_ms,
             'fingerprint': self.fingerprint,
@@ -316,7 +336,9 @@ def _emotion_fingerprint(
     kf_path: Path, sound_paths: List[Path], *, duration_s: float, sound_at_s: float,
     zero_axes: Tuple[str, ...], axis_signs: Tuple[float, float, float, float],
     head_scale: float, mouth_max_deg: float, codec_delay_ms: int, offline_delay_ms: int,
-    sit: bool = False,
+    sit: bool = False, soften_at_s: Optional[float] = None, soften_duration_s: float = 1.0,
+    relax_at_s: Optional[float] = None, reinit_at_s: Optional[float] = None,
+    reinit_ramp_s: float = 2.0, end_mode: str = 'keep', push_knee_deg: float = 0.0,
 ) -> str:
     h = hashlib.sha256()
     h.update(kf_path.read_bytes())
@@ -325,8 +347,11 @@ def _emotion_fingerprint(
         h.update(sp.read_bytes())
     h.update(
         f'|{duration_s}|{sound_at_s}|{zero_axes}|{axis_signs}|'
-        f'{head_scale}|{mouth_max_deg}|{codec_delay_ms}|{offline_delay_ms}|{sit}'.encode()
+        f'{head_scale}|{mouth_max_deg}|{codec_delay_ms}|{offline_delay_ms}|{sit}|'
+        f'{soften_at_s}|{soften_duration_s}|{relax_at_s}|{reinit_at_s}|{reinit_ramp_s}|{end_mode}'.encode()
     )
+    if push_knee_deg:
+        h.update(f'|push_knee_deg={push_knee_deg}'.encode())
     return h.hexdigest()[:16]
 
 
@@ -391,8 +416,8 @@ def read_emotion_specs(emotions_dir: Optional[Path] = None) -> Tuple[Dict[str, E
             label_en = str(entry.get('label_en') or name).strip() or name
             description = str(entry.get('description') or '').strip()
             tier = entry.get('tier', 1)
-            if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (1, 2, 3):
-                raise ValueError('tier must be 1, 2, or 3')
+            if isinstance(tier, bool) or not isinstance(tier, int) or tier not in (1, 2, 3, 4):
+                raise ValueError('tier must be 1, 2, 3, or 4')
             risk = str(entry.get('risk') or 'low').strip().lower()
             if risk not in VALID_RISKS:
                 raise ValueError(f'risk must be one of {VALID_RISKS}')
@@ -426,6 +451,47 @@ def read_emotion_specs(emotions_dir: Optional[Path] = None) -> Tuple[Dict[str, E
             if duration_s + 1e-6 < times[-1]:
                 raise ValueError(f'duration_s ({duration_s:.2f}s) must be >= last keyframe time ({times[-1]:.2f}s)')
 
+            soften_at_s = None if entry.get('soften_at_s') is None else _finite_float(entry.get('soften_at_s'), 'soften_at_s')
+            soften_duration_s = _finite_float(entry.get('soften_duration_s', 1.0), 'soften_duration_s')
+            relax_at_s = None if entry.get('relax_at_s') is None else _finite_float(entry.get('relax_at_s'), 'relax_at_s')
+            push_knee_deg = _finite_float(entry.get('push_knee_deg', 0.0), 'push_knee_deg')
+            reinit_at_s = None if entry.get('reinit_at_s') is None else _finite_float(entry.get('reinit_at_s'), 'reinit_at_s')
+            reinit_ramp_s = _finite_float(entry.get('reinit_ramp_s', 2.0), 'reinit_ramp_s')
+            end_mode = str(entry.get('end_mode') or 'keep').strip().lower()
+            if end_mode not in VALID_END_MODES:
+                raise ValueError(f'end_mode must be one of {VALID_END_MODES}')
+            if soften_at_s is not None:
+                if not sit:
+                    raise ValueError('soften_at_s requires sit=true')
+                if not 0.1 <= soften_duration_s <= 5.0:
+                    raise ValueError('soften_duration_s must be within [0.1, 5.0]')
+                if not 0.0 < soften_at_s < duration_s:
+                    raise ValueError('soften_at_s must be within (0, duration_s)')
+                if relax_at_s is None:
+                    relax_at_s = soften_at_s + soften_duration_s
+                elif relax_at_s + 1e-6 < soften_at_s + soften_duration_s:
+                    raise ValueError('relax_at_s must be >= soften_at_s + soften_duration_s')
+            if relax_at_s is not None:
+                if not sit:
+                    raise ValueError('relax_at_s requires sit=true')
+                if not 0.0 < relax_at_s < duration_s:
+                    raise ValueError('relax_at_s must be within (0, duration_s)')
+            if not 0.0 <= push_knee_deg <= 45.0:
+                raise ValueError('push_knee_deg must be within [0, 45]')
+            if push_knee_deg and (relax_at_s is None or relax_at_s < 1.0):
+                raise ValueError('push_knee_deg requires relax_at_s >= 1.0')
+            if reinit_at_s is not None:
+                if relax_at_s is None:
+                    raise ValueError('reinit_at_s requires relax_at_s')
+                if not 0.2 <= reinit_ramp_s <= 5.0:
+                    raise ValueError('reinit_ramp_s must be within [0.2, 5.0]')
+                if not (relax_at_s + 0.2 <= reinit_at_s < duration_s):
+                    raise ValueError('reinit_at_s must be within [relax_at_s + 0.2, duration_s)')
+            if end_mode == 'hold' and reinit_at_s is None:
+                raise ValueError('end_mode="hold" requires reinit_at_s')
+            if end_mode == 'off' and relax_at_s is None:
+                raise ValueError('end_mode="off" requires relax_at_s')
+
             sound_at_s = _finite_float(entry.get('sound_at_s', 0.0), 'sound_at_s')
             raw_sounds = entry.get('sounds', [])
             if not isinstance(raw_sounds, list):
@@ -450,7 +516,9 @@ def read_emotion_specs(emotions_dir: Optional[Path] = None) -> Tuple[Dict[str, E
                 zero_axes=zero_axes, axis_signs=axis_signs,
                 head_scale=head_scale, mouth_max_deg=mouth_max_deg,
                 codec_delay_ms=codec_delay_ms, offline_delay_ms=offline_delay_ms,
-                sit=sit,
+                sit=sit, soften_at_s=soften_at_s, soften_duration_s=soften_duration_s,
+                relax_at_s=relax_at_s, reinit_at_s=reinit_at_s,
+                reinit_ramp_s=reinit_ramp_s, end_mode=end_mode, push_knee_deg=push_knee_deg,
             )
             specs[name] = EmotionSpec(
                 name=name,
@@ -474,6 +542,13 @@ def read_emotion_specs(emotions_dir: Optional[Path] = None) -> Tuple[Dict[str, E
                 uses_mouth=uses_mouth,
                 fingerprint=fp,
                 sit=sit,
+                soften_at_s=soften_at_s,
+                soften_duration_s=soften_duration_s,
+                relax_at_s=relax_at_s,
+                push_knee_deg=push_knee_deg,
+                reinit_at_s=reinit_at_s,
+                reinit_ramp_s=reinit_ramp_s,
+                end_mode=end_mode,
             )
         except Exception as exc:
             errors[str(name)] = str(exc)
@@ -556,5 +631,6 @@ class CustomEmotionManager:
             'remaining_s': round(remaining, 3),
             'sound': active.get('sound'),
             'audio_mode': active.get('audio_mode'),
+            'stage': active.get('stage'),
             'fingerprint': spec.fingerprint,
         }

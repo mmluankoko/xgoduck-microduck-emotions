@@ -152,6 +152,57 @@
       "sounds": ["sounds/devastated.wav"],
       "sound_at_s": 0.0,
       "description": "惊叫一声立刻坐下，坐姿垂头抽泣摇三下头再抬平；结束后保持坐姿，点击「站起」恢复站立。"
+    },
+    "play_dead_v1": {
+      "label_zh": "装死v1(渐软瘫倒)",
+      "label_en": "Play dead v1 (soften)",
+      "tier": 4,
+      "risk": "high",
+      "sit": true,
+      "duration_s": 7.5,
+      "soften_at_s": 2.2,
+      "soften_duration_s": 1.0,
+      "push_knee_deg": 45.0,
+      "relax_at_s": 3.6,
+      "end_mode": "off",
+      "keyframes": "keyframes/play_dead_v1.json",
+      "sounds": ["sounds/play_dead_v1.wav"],
+      "sound_at_s": 0.0,
+      "description": "装死 v1（需铺软垫）：惊叫坐下后缓缓后仰侧歪，2.2s 开始渐软，2.9s 起双腿蹬地，明显后倒时卸力，最迟 3.6s。约 4.8s 播咽气鸭叫，结束保持卸力。"
+    },
+    "play_dead_v2": {
+      "label_zh": "装死v2(瞬倒+抽搐回正)",
+      "label_en": "Play dead v2 (relax+init)",
+      "tier": 4,
+      "risk": "high",
+      "sit": true,
+      "duration_s": 7.6,
+      "push_knee_deg": 45.0,
+      "relax_at_s": 1.8,
+      "reinit_at_s": 3.12,
+      "reinit_ramp_s": 2.0,
+      "end_mode": "hold",
+      "keyframes": "keyframes/play_dead_v2.json",
+      "sounds": ["sounds/play_dead_v2.wav"],
+      "sound_at_s": 0.0,
+      "description": "装死 v2（需铺软垫）：惊叫坐下并甩头后仰，1.1s 起双腿蹬地，明显后倒时卸力，最迟 1.8s。3.12s 起确认仰躺稳定后上力回默认关节角，约 5.5s 张嘴咽气。"
+    },
+    "play_dead_v2_soft": {
+      "label_zh": "装死v2轻摔(缓仰+回正)",
+      "label_en": "Play dead v2 (soft fall)",
+      "tier": 4,
+      "risk": "high",
+      "sit": true,
+      "duration_s": 7.7,
+      "push_knee_deg": 45.0,
+      "relax_at_s": 1.9,
+      "reinit_at_s": 3.22,
+      "reinit_ramp_s": 2.0,
+      "end_mode": "hold",
+      "keyframes": "keyframes/play_dead_v2_soft.json",
+      "sounds": ["sounds/play_dead_v2_soft.wav"],
+      "sound_at_s": 0.0,
+      "description": "装死 v2 轻摔版（需铺软垫）：后仰更缓、幅度更小，1.2s 起双腿蹬地，明显后倒时卸力，最迟 1.9s。3.22s 起确认仰躺稳定后上力回默认关节角，约 5.6s 张嘴咽气。"
     }
   }
 }

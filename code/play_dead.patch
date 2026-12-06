@@ -1,0 +1,234 @@
+diff --git a/python/controller.py b/python/controller.py
+--- a/python/controller.py
++++ b/python/controller.py
+@@ -33,6 +33,10 @@
+ SITSTAND_STAND_ACTION_SCALE = 1.1
+ KICK_S = 0.4
+ CONTROL_PERIOD = 1.0 / 50.0
++PLAY_DEAD_PUSH_S = 0.70
++PLAY_DEAD_PUSH_RAMP_S = 0.22
++PLAY_DEAD_SAGITTAL_JOINTS = tuple(MOTOR_IDS.index(i) for i in (12, 13, 14, 22, 23, 24))
++PLAY_DEAD_KNEES = tuple(MOTOR_IDS.index(i) for i in (13, 23))
+ IMU_CALIBRATION_SETTLE_S = .5
+ IMU_CALIBRATION_MAX_RETRIES = 10
+ SITTING_CALIBRATION_RETRIES = 3
+@@ -776,7 +780,7 @@
+             self.last_error = ''
+             self.web_time = time.monotonic()
+             self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+-            self.arm_pending = fb is not None and not fb.enabled
++            self.arm_pending = self.mode in ('hold', 'policy') and fb is not None and not fb.enabled
+             if previous == 'calibrate' and mode != 'calibrate':
+                 self.cal_done = [False]*15
+                 self.cal_expected_index = None
+@@ -1169,6 +1173,13 @@
+         self.cancel_emotion_sound(stop_playback=stop_id is not None, upto_instance_id=stop_id)
+         if prev is None:
+             return False
++        if 'fall_stage' in prev:
++            # An interrupted fall must never resume the pending re-arm or the walking policy.
++            if self.mode in ('policy', 'hold'):
++                self.mode = 'off'
++            self._stop_sitstand_locked()
++            self.policy_needs_reset = True
++            self._disarm_now()
+         if reset_pose:
+             self.twist, self.head, self.mouth = [0.0]*3, [0.0]*4, 0.0
+         if bump_generation:
+@@ -1637,6 +1648,148 @@
+         self.mouth = em_mouth
+         return generation, em['instance_id'], em_head, em_mouth, False
+
++    def _step_fall_emotion_locked(self, now, fb, filt, age):
++        """Own the motor output from the first timed fall event through completion."""
++        em = self._active_emotion
++        if self.mode != 'policy' or em is None or em['motion_start_at'] is None:
++            return False  # Shadow stays on the ordinary, unloaded preview path.
++        spec = em['spec']
++        if spec.relax_at_s is None:
++            return False
++        push_at = spec.relax_at_s - PLAY_DEAD_PUSH_S if spec.push_knee_deg else spec.relax_at_s
++        first_event = min(push_at, spec.soften_at_s) if spec.soften_at_s is not None else push_at
++        elapsed = now - em['motion_start_at']
++        if elapsed < first_event:
++            return False
++
++        valid = bool(fb and age < FEEDBACK_HOLD_S and fb.imu_ok and filt
++                     and filt['imu_fusion_ready']
++                     and age + elapsed_us(fb.sample_us, fb.imu_us) / 1e6 <= IMU_STALE_S)
++        if 'fall_stage' not in em:
++            em['fall_stage'] = 'before_release'
++            em['soften_target'] = tuple(self.last_action)
++        stage = em['fall_stage']
++        if (not valid or self.fault_hold or not self._command_link_ok_locked(fb)
++                or self._motion_mask_locked(fb, now) != ALL_MASK
++                or self.stall.qualified or self.battery_phase != 'normal'):
++            self.last_error = 'Play dead stopped: motion feedback or power unavailable.'
++            self._stop_custom_emotion_locked()
++            return True
++
++        sampled = spec.sample(elapsed)
++        if stage == 'before_release' and (not fb.enabled or self.arm_pending or self.sitstand_phase != 'sit'
++                                          or self.recovery.phase != 'walk'):
++            self.last_error = 'Play dead stopped: seated control was lost before release.'
++            self._stop_custom_emotion_locked()
++            return True
++        command_mode = None
++        tipping_backward = False
++        if stage == 'before_release' and elapsed < spec.relax_at_s:
++            target = list(em['soften_target'])
++            if spec.soften_at_s is not None and elapsed >= spec.soften_at_s:
++                # Approximate lower stiffness without changing the servos' stored gains.
++                weight = min(1.0, (elapsed - spec.soften_at_s) / spec.soften_duration_s)
++                target = [goal + (actual - goal) * weight for goal, actual in zip(target, fb.angles)]
++            if elapsed >= push_at:
++                tipping_backward = self._play_dead_push_locked(em, fb, filt, elapsed, target)
++            if not tipping_backward:
++                command_mode = HOLD
++        if command_mode is None:
++            if stage == 'before_release' and spec.push_knee_deg:
++                self._log_play_dead_release_locked(em, fb, filt, now, elapsed, tipping_backward)
++            command_mode, target = self._fall_release_or_rearm_locked(now, fb, filt, em, elapsed)
++            if command_mode is None:
++                return True
++        if sampled is None:
++            completed_hold = (spec.end_mode == 'hold' and em['fall_stage'] == 'ramp'
++                              and now - em['ramp_at'] >= spec.reinit_ramp_s)
++            self.mode = 'hold' if completed_hold else 'off'
++            if spec.end_mode == 'hold' and not completed_hold:
++                self.last_error = 'Play dead stopped: return to the default pose did not finish.'
++            em.pop('fall_stage')  # Normal finish preserves the WAV tail and the selected end mode.
++            self._stop_sitstand_locked()
++            self._stop_custom_emotion_locked(cancel_sound=False)
++            command_mode = HOLD if completed_hold else DISARM
++            target = list(self.policy.default_deg)
++            target[MOUTH_INDEX] = 0.0
++        elif em['fall_stage'] == 'ramp' and now - em['ramp_at'] >= spec.reinit_ramp_s:
++            self.mouth = target[MOUTH_INDEX] = sampled[1]
++        self.last_action = list(target)
++        self._send_motion_locked(fb, command_mode, target)
++        return True
++
++    def _play_dead_push_locked(self, em, fb, filt, elapsed, target):
++        """Extend the bent legs briefly toward neutral. Return True to unload on a back tip."""
++        gx, _, gz = filt['grav']
++        pitch = math.degrees(math.atan2(gx, -gz))
++        if 'push_start' not in em:
++            left, right = (fb.angles[index] for index in PLAY_DEAD_KNEES)
++            if fb.mask & LEG_FEEDBACK_MASK != LEG_FEEDBACK_MASK or left < 20.0 or right > -20.0:
++                return False
++            fraction = min(1.0, em['spec'].push_knee_deg / max(left, -right))
++            em['push_start'] = (elapsed, pitch, tuple(fb.angles), fraction)
++        start_at, seated_pitch, angles, fraction = em['push_start']
++        # XGO body-frame pitch and Y gyro are negative as the nose rises.
++        if pitch <= min(-28.0, seated_pitch - 12.0) and filt['gyro_rad'][1] < -0.25:
++            return True
++        weight = min(1.0, (elapsed - start_at) / PLAY_DEAD_PUSH_RAMP_S)
++        for index in PLAY_DEAD_SAGITTAL_JOINTS:
++            target[index] = angles[index] * (1.0 - fraction * weight)
++        return False
++
++    def _log_play_dead_release_locked(self, em, fb, filt, now, elapsed, tipping_backward):
++        if self.servo_feedback_log is None:
++            return
++        push = em.get('push_start')
++        gx, _, gz = filt['grav']
++        self.servo_feedback_log.record(
++            'play_dead_release', fb, self.mode, now, self.diagnostics.get('servo_bus_voltage_mv'),
++            self.diagnostic_time, emotion=em['spec'].name,
++            reason='backward_tip' if tipping_backward else 'push_deadline', elapsed_s=round(elapsed, 3),
++            pitch_deg=round(math.degrees(math.atan2(gx, -gz)), 1),
++            knee_target_deg=[round(self.last_action[i], 1) for i in PLAY_DEAD_KNEES] if push else None,
++            knee_start_deg=[round(push[2][i], 1) for i in PLAY_DEAD_KNEES] if push else None,
++            knee_actual_deg=[round(fb.angles[i], 1) for i in PLAY_DEAD_KNEES],
++        )
++
++    def _fall_release_or_rearm_locked(self, now, fb, filt, em, elapsed):
++        spec = em['spec']
++        if em['fall_stage'] == 'before_release':
++            self._stop_sitstand_locked()
++            em.update(fall_stage='released', release_seq=(self.seq + 1) & 0xffffffff)
++            return DISARM, self.policy.default_deg
++        if em['fall_stage'] == 'released':
++            if spec.reinit_at_s is None or elapsed < spec.reinit_at_s:
++                return DISARM, self.policy.default_deg
++            release_confirmed = not fb.enabled and elapsed_us(fb.command_seq, em['release_seq']) < 0x80000000
++            gx, gy, gz = filt['grav']
++            lying = (-gx if spec.push_knee_deg else abs(gx)) > math.hypot(gy, gz)
++            settled = math.hypot(*filt['gyro_rad']) < 1.0
++            if release_confirmed and lying and settled and fb.mask == ALL_MASK:
++                em.update(fall_stage='arming', arm_at=now, arm_target=tuple(fb.angles),
++                          arm_seq=(self.seq + 1) & 0xffffffff)
++                return ARM, em['arm_target']
++            if elapsed < spec.reinit_at_s + 0.5:
++                return DISARM, self.policy.default_deg
++            self.last_error = 'Play dead stopped: no stable lying pose after release.'
++        elif em['fall_stage'] == 'arming':
++            if fb.enabled and elapsed_us(fb.command_seq, em['arm_seq']) < 0x80000000:
++                em.update(fall_stage='ramp', ramp_at=now)
++            elif now - em['arm_at'] < FEEDBACK_HOLD_S:
++                return None, None
++            else:
++                self.last_error = 'Play dead stopped: MCU did not confirm re-arm.'
++        elif not fb.enabled:
++            self.last_error = 'Play dead stopped: torque was lost during the return.'
++
++        if em['fall_stage'] == 'ramp' and fb.enabled:
++            weight = min(1.0, (now - em['ramp_at']) / spec.reinit_ramp_s)
++            target = [start + (goal - start) * weight
++                      for start, goal in zip(em['arm_target'], self.policy.default_deg)]
++            return HOLD, target
++        self._stop_custom_emotion_locked()
++        return None, None
++
+     def _emotion_ready_locked(self, now, spec=None):
+         if self.stall.phase == 'retreat':
+             return False, STALL_RETREAT
+@@ -1652,6 +1805,8 @@
+             return False, 'IMU calibration is in progress'
+         if self._emotion_reloading:
+             return False, 'custom emotions are reloading; try again shortly'
++        if self._active_emotion is not None and 'fall_stage' in self._active_emotion:
++            return False, 'stop the active play-dead motion before starting another emotion'
+         if self.roller_mode:
+             return False, 'custom emotion requires Walk mode; disable Skating mode first'
+         if self.mode not in ('shadow', 'policy'):
+@@ -2460,6 +2615,8 @@
+             self._battery_step_locked(now)
+             fb, filt, generation, mode = self.feedback, self.filtered, self.generation, self.mode
+             age = now - self.rx_time
++            if self._step_fall_emotion_locked(now, fb, filt, age):
++                return
+             if self._step_stall_locked(fb, filt, now, age):
+                 self._finish_roller_glide_locked('interrupted')
+                 return
+diff --git a/python/motion_access.py b/python/motion_access.py
+--- a/python/motion_access.py
++++ b/python/motion_access.py
+@@ -647,6 +647,8 @@
+             elif kind == 'custom_emotion':
+                 emotion_name = values.get('emotion_name')
+                 em_spec = self.controller.custom_emotions.get(emotion_name)
++                if em_spec.has_fall_stages:
++                    raise ValueError('装死表情请在网页控制页手动触发。')
+                 if getattr(self.controller, 'roller_mode', False) is True:
+                     raise ValueError('情绪表情需要普通行走模式，请先关闭滑行模式。')
+                 # Include up to 1.5s audio-enqueue wait + codec delay so voice deadline never cuts off early.
+diff --git a/python/duck_thing.py b/python/duck_thing.py
+--- a/python/duck_thing.py
++++ b/python/duck_thing.py
+@@ -149,11 +149,12 @@
+             data = request(self.port, self.token, '/skills', timeout=1.5)
+             items = data.get('skills')
+             if isinstance(items, list):
+-                return [item for item in items if isinstance(item, dict) and isinstance(item.get('name'), str)]
++                return [item for item in items if isinstance(item, dict)
++                        and isinstance(item.get('name'), str) and not item.get('has_fall_stages')]
+         except Exception:
+             pass
+         specs, _ = read_skill_specs()
+-        return [spec.metadata() for spec in specs.values()]
++        return [spec.metadata() for spec in specs.values() if not spec.has_fall_stages]
+
+     def play_skill(self, name):
+         if not isinstance(name, str) or not SKILL_NAME_RE.fullmatch(name.strip()):

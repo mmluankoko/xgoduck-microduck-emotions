@@ -4,7 +4,7 @@
 
 ---
 
-请帮我把 `https://github.com/mmluankoko/xgoduck-microduck-emotions` 中的 **13 项原厂情绪表情包（`microduck_emotions`，含 12 项站立表情 + 1 项坐姿表情 `devastated` + 16 份原厂合成音色 WAV）** 完整、安全地接入我的 **XGO-Duck（Arduino UNO Q）** 板端 Runtime。
+请帮我把 `https://github.com/mmluankoko/xgoduck-microduck-emotions` 中的 **16 项情绪表情包（12 项站立、1 项坐姿 `devastated`、3 个装死变体，共 19 份 WAV）** 完整接入我的 **XGO-Duck（Arduino UNO Q）** 板端 Runtime。
 
 我的小鸭局域网 IP 是：`<你的小鸭 IP>`（如果还没告诉你 SSH 登录方式，请先问我）。
 
@@ -12,8 +12,9 @@
 
 - 如果我提供的是 GitHub 仓库链接，请先用 `git clone` 将其拉取到当前工作区的一个独立子目录（例如 `xgoduck-microduck-emotions/`）；如果我提供的是本地路径，直接读取即可。
 - 核心文件清单：
-  - `emotions_pack/`：已整理好的 13 项情绪素材（`manifest.json`、`keyframes/*.json`、`sounds/*.wav`）
+  - `emotions_pack/`：已整理好的 16 项情绪素材（`manifest.json`、`keyframes/*.json`、`sounds/*.wav`）
   - `code/custom_emotions.py`：100% 独立的纯标准库情绪管理模块，可直接放入板端 `python/custom_emotions.py`
+  - `code/play_dead.patch`：在已接入基础情绪逻辑的 Runtime 中合并三版装死控制与触发限制
   - `code/INTEGRATION_REFERENCE.md`：基于官方 `v0.3.9` 的逐文件纯净集成参考手册（含所有关键接口、状态机与防竞态要点）
   - `LICENSE`：上游 `pollen-robotics/microduck_emotions` 的 Apache-2.0 协议
 
@@ -47,21 +48,21 @@
      - `python/main.py`
      - `python/duck_thing.py`
      - `assets/index.html` 与 `assets/app.js`（记得刷新 `app.js?v=...` 查询参数避免浏览器旧缓存）
-   - 保留我原有的所有功能和配置，不引入无关改动。
+   - 基础动作合并后，按参考手册的「装死动作接入」检查并合并 `code/play_dead.patch`。已装旧版情绪包时从这一步升级。保留原有的定制功能和配置。
 4. **本地静态检查与单元测试**：
    - 对所有修改后的 `.py` 文件运行 `py_compile` 检查语法零错误；
    - 校验 `emotions_pack/manifest.json` 与所有 `keyframes/*.json` 均为合法的无 BOM UTF-8 JSON；
-   - 用 `CustomEmotionManager` 本地加载 `emotions_pack/`，确认加载出 **13 项表情、`errors == {}`**，并且 `devastated.sit == True`、所有 WAV 文件存在且可正常解码为 16-bit mono PCM。
+   - 用 `CustomEmotionManager` 本地加载 `emotions_pack/`，确认加载出 **16 项表情、`errors == {}`**，`devastated.sit == True`，三个装死条目的 `has_fall_stages == True`，以及所有 WAV 均可正常解码为 16-bit mono PCM。
 5. **确认卸力后推送部署并重启**：
    - 在推送与重启 App 前，先向我确认小鸭已扶稳且处于舵机卸力状态；
    - 原子推送 `emotions_pack/` 到板端 `<AppRoot>/data/custom_emotions/`，并同步合并后的 `python/` 与 `assets/` 文件；
    - 保持文件权限与属主为 `arduino:arduino`，重启 XGO-Duck App 容器/服务。
 6. **只读验收与交付**：
    - 只读检查：
-     - `GET http://<BOARD_IP>:9527/api/emotions`：确认返回 **13 个表情** 且 `errors` 为空对象 `{}`；
-     - `GET http://<BOARD_IP>:9527/api/status`：确认包含 `custom_emotions`（13 项）、`custom_emotion`、`emotion_ready`、`seated_emotion_ready`；
+     - `GET http://<BOARD_IP>:9527/api/emotions`：确认返回 **16 个表情**，`errors == {}`，三个装死条目的 `push_knee_deg == 45.0`；
+     - `GET http://<BOARD_IP>:9527/api/status`：确认包含 `custom_emotions`（16 项）、`custom_emotion`、`emotion_ready`、`seated_emotion_ready`；
      - `GET http://<BOARD_IP>/api/voice/status`：确认语音进程正常启动（无崩溃/报错）。
    - 验收完成后告诉我：
      1. 备份文件位置与回滚命令；
-     2. 如何在控制页 `http://<BOARD_IP>:9527/` 先用「仅推理（卸力）」模式试听测试，以及如何通过语音对话唤醒 `PlayEmotion`；
+     2. 如何在控制页 `http://<BOARD_IP>:9527/` 用「仅推理（卸力）」试听全部表情，通过语音 `PlayEmotion` 触发基础 13 项，以及如何在软垫上从网页手动测试装死；
      3. 如果觉得音画对齐略早或略晚，如何微调 `data/custom_emotions/manifest.json` 中的 `codec_motion_delay_ms`（默认 `500` ms）并在卸力态热重载生效。

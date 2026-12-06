@@ -1,6 +1,6 @@
 # XGO-Duck 原厂情绪表情（`microduck_emotions`）纯净集成参考手册
 
-本手册面向 **AI Agent** 与开发者，基于官方 **`xgoduck_runtime_arduino` `v0.3.9`** 梳理接入 **13 项原厂情绪表情（12 项站立 + 1 项坐姿 `devastated`）** 的**最小、纯情绪改动清单**。
+本手册面向 AI Agent 与开发者，说明如何在 `xgoduck_runtime_arduino` `v0.3.9` 接入 16 项情绪。第二节接入基础 13 项，第三节在同一套基础逻辑上接入三版装死。
 
 > **设计原则**：
 > - **完全独立**：不依赖任何自定义 ONNX 技能、策略覆写或额外插件。
@@ -13,7 +13,7 @@
 
 | 目标路径（板端 `<AppRoot>` 下） | 操作类型 | 核心职责 |
 | --- | --- | --- |
-| `data/custom_emotions/` | **新增目录** | 复制本包 `emotions_pack/` 全部内容（`manifest.json` + 13 个 `keyframes/*.json` + 16 个 `sounds/*.wav`） |
+| `data/custom_emotions/` | **新增或合并目录** | 复制或合并本包 `emotions_pack/`（`manifest.json`、16 个关键帧 JSON、19 个 WAV） |
 | `python/custom_emotions.py` | **新增文件** | 直接复制本包 `code/custom_emotions.py`（纯标准库，负责清单解析、关键帧线性插值、零位映射、WAV 安全路径校验与 PCM 读取） |
 | `python/duck_sound.py` | **局部合并** | 增加 `prepare_local_pcm`、`_enqueue_long_pcm_atomic`、`cancel_local_prefix`、`play_local_pcm`（复用语音通道 Codec 播放 48 kHz WAV 并支持即时打断） |
 | `python/voice_process.py` | **局部合并** | 增加 `play_emotion_wav` / `stop_emotion_wav`（支持 Codec 与离线 ALSA `aplay` 双通道、单调 `instance_id` 防旧播覆盖）及内部 IPC `/play-wav`、`/stop-wav` |
@@ -22,7 +22,7 @@
 | `python/main.py` | **局部合并** | 暴露内部 IPC `GET /emotions`、桥接语音进程 WAV 播放/停止回调、注册 HTTP API `/api/emotions`、`/api/emotion`、`/api/emotions/reload` |
 | `python/duck_thing.py` | **局部合并** | 注册语音 / MCP 工具 `PlayEmotion`，并在 `GetStatus` 中返回 `custom_emotion` 与 `custom_emotions` |
 | `assets/index.html` | **局部合并** | 控制页新增「情绪表情（原厂音色）」卡片区域、独立样式与 `app.js` 缓存版本号刷新 |
-| `assets/app.js` | **局部合并** | 渲染 13 个表情按钮与「停止表情」按钮、区分站立/坐姿就绪态、中文错误提示本地化与状态轮询联动 |
+| `assets/app.js` | **局部合并** | 根据清单渲染表情按钮和「停止表情」按钮，区分站立与坐姿就绪态 |
 
 ---
 
@@ -35,7 +35,7 @@
 核心约定：
 - 默认读取 `<AppRoot>/data/custom_emotions/manifest.json`（也可通过环境变量 `XGO_CUSTOM_EMOTIONS_DIR` 指定）。
 - 音频同步默认补偿：`codec_motion_delay_ms=500`（蓝牙/USB 语音 Codec 缓冲延时），`offline_motion_delay_ms=80`（离线 ALSA `aplay` 延时）；单条表情可在 `manifest.json` 中覆写。
-- 坐姿表情通过 `manifest.json` 中的 `"sit": true` 声明（当前仅 `devastated`）。
+- `devastated` 和三版装死通过 `manifest.json` 中的 `"sit": true` 声明坐姿起手。
 
 ---
 
@@ -506,16 +506,33 @@ def _enqueue_long_pcm_atomic(audio, pcm, max_duration_s, *, should_cancel=None,
 
 ---
 
-## 三、推荐验收清单
+## 三、装死动作接入
+
+[`play_dead.patch`](./play_dead.patch) 包含 `controller.py`、`motion_access.py` 和 `duck_thing.py` 的装死增量。已有旧版 13 项情绪包可直接从本节开始。纯净 Runtime 先按第二节接好基础情绪模块、声音链路和网页入口。
+
+1. 在本机的 Runtime 副本根目录用 `git apply --check --ignore-space-change /path/to/code/play_dead.patch` 预检。通过后用同样的参数去掉 `--check` 应用。如果目标文件已有其他定制导致补丁上下文不匹配，按补丁中的函数和调用点逐项合并；已有装死逻辑时对照差异更新。
+2. 同步本包的 `custom_emotions.py`，并把 `play_dead_v1`、`play_dead_v2`、`play_dead_v2_soft` 及各自的关键帧、WAV 合入目标情绪包。保留目标清单中自定义的其他条目和音频延时设置。发布包中的三版设为 `push_knee_deg=45.0`，共用最长 `0.70s` 的蹬地窗口。
+3. 部署前复核以下接入点：
+
+   | 文件 | 改动与行为 |
+   | --- | --- |
+   | `python/controller.py` | 在 `step()` 的锁内、普通策略推理和跌倒恢复之前执行有时序的倒地阶段。`shadow` 沿用卸力试听。起蹬使用实测的坐姿髋膝踝角，机身明显后倒或窗口结束时卸力。v1 结束保持卸力，v2 两版只有收到卸力回执且确认仰躺稳定才重新上力回默认关节角。停止或反馈故障会取消后续上力。可通过 `data/servo-feedback.log` 的 `play_dead_release` 事件查看卸力原因、实测膝角和俯仰角。 |
+   | `python/motion_access.py` | 网页表情按钮沿用已有入口。语音与远程动作在入队前拒绝 `has_fall_stages` 表情。 |
+   | `python/duck_thing.py` | IPC 与本地降级目录均过滤 `has_fall_stages`，语音工具仍展示基础表情。 |
+
+---
+
+## 四、推荐验收清单
 
 1. **本地离线验证**（部署前）：
    - 对修改的所有 `.py` 执行 `python -m py_compile` 零报错；
-   - 使用 `CustomEmotionManager('emotions_pack')` 加载校验，确认 `len(specs) == 13`、`errors == {}`，且 `devastated.sit is True`、每条表情 `sample(0.0)` 正常返回 4 轴头颈与嘴部角度。
+   - 使用 `CustomEmotionManager(Path('emotions_pack'))` 加载校验。完整包应返回 16 项和 `errors == {}`，`devastated.sit is True`，三版装死 `has_fall_stages is True`。每条表情 `sample(0.0)` 应正常返回 4 轴头颈与嘴部角度。
 2. **板端只读验收**（重启 App 后，严禁自动发运动/上力请求）：
-   - `GET http://<BOARD_IP>:9527/api/emotions`：`len(emotions) == 13`，`errors == {}`；
-   - `GET http://<BOARD_IP>:9527/api/status`：`custom_emotions` 长度为 13，`emotion_ready` 在 `shadow` 卸力态下为 `true`；
+   - `GET http://<BOARD_IP>:9527/api/emotions`：完整包应有 16 项，`errors == {}`，三版装死的 `push_knee_deg == 45.0`；
+   - `GET http://<BOARD_IP>:9527/api/status`：确认清单与部署内容一致，`emotion_ready` 在反馈正常的 `shadow` 卸力态下为 `true`；
    - `GET http://<BOARD_IP>/api/voice/status`：`state` 正常（如 `idle`），无异常报错。
 3. **人工实机体验**：
    - 先在 **仅推理（Inference only）** 卸力模式下点任意表情按钮，确认扬声器清晰播放原厂合成鸭叫且舵机保持卸力；
    - 扶稳上力进入 **行走 / 起身（Walk / get up）**，站稳 1 秒后测试站立表情（如 `yes`、`laugh`、`sad`）；
    - 点击 `devastated`（伤心大哭），确认小鸭先坐下再低头张嘴哭泣，播完保持坐姿；若需起立，手动点击「站起（Stand）」。
+   - 在软垫上从网页手动测试装死，给机身后方留出空间。检查 v1 结束保持卸力，v2 两版在确认仰躺后回正关节。可按 `play_dead_release` 日志区分检测到后倒与发力时间到期两种卸力路径。
